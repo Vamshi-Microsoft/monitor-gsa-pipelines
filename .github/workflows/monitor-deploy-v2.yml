@@ -469,6 +469,176 @@ jobs:
             email-report.html
           retention-days: 30
 
+      - name: Create Azure DevOps Tasks for low success rate repos
+        if: ${{ env.ADO_USER_STORY_URL != '' && env.ADO_PAT != '' }}
+        env:
+          ADO_USER_STORY_URL: ${{ secrets.ADO_USER_STORY_URL }}
+          ADO_PAT: ${{ secrets.ADO_PAT }}
+          SUCCESS_THRESHOLD: '25'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const https = require('https');
+
+            const results = JSON.parse(fs.readFileSync('pipeline-results.json', 'utf8'));
+            const threshold = parseInt(process.env.SUCCESS_THRESHOLD, 10);
+
+            // Parse the User Story URL: https://dev.azure.com/{org}/{project}/_workitems/edit/{id}
+            // or https://{org}.visualstudio.com/{project}/_workitems/edit/{id}
+            const url = process.env.ADO_USER_STORY_URL.trim();
+            const pat = process.env.ADO_PAT;
+
+            let org, project, parentId;
+            let m = url.match(/^https?:\/\/dev\.azure\.com\/([^\/]+)\/([^\/]+)\/_workitems\/edit\/(\d+)/i);
+            if (m) {
+              org = m[1]; project = decodeURIComponent(m[2]); parentId = m[3];
+            } else {
+              m = url.match(/^https?:\/\/([^.]+)\.visualstudio\.com\/([^\/]+)\/_workitems\/edit\/(\d+)/i);
+              if (m) { org = m[1]; project = decodeURIComponent(m[2]); parentId = m[3]; }
+            }
+            if (!org || !project || !parentId) {
+              core.setFailed(`Could not parse ADO_USER_STORY_URL. Expected https://dev.azure.com/{org}/{project}/_workitems/edit/{id}. Got: ${url}`);
+              return;
+            }
+
+            const orgBaseUrl = `https://dev.azure.com/${org}`;
+            const authHeader = 'Basic ' + Buffer.from(':' + pat).toString('base64');
+
+            function adoRequest(method, path, body, contentType) {
+              return new Promise((resolve, reject) => {
+                const u = new URL(orgBaseUrl + path);
+                const opts = {
+                  method,
+                  hostname: u.hostname,
+                  path: u.pathname + u.search,
+                  headers: {
+                    'Authorization': authHeader,
+                    'Accept': 'application/json'
+                  }
+                };
+                let payload = null;
+                if (body !== undefined && body !== null) {
+                  payload = typeof body === 'string' ? body : JSON.stringify(body);
+                  opts.headers['Content-Type'] = contentType || 'application/json';
+                  opts.headers['Content-Length'] = Buffer.byteLength(payload);
+                }
+                const req = https.request(opts, (res) => {
+                  let data = '';
+                  res.on('data', (c) => data += c);
+                  res.on('end', () => {
+                    if (res.statusCode >= 200 && res.statusCode < 300) {
+                      try { resolve(data ? JSON.parse(data) : {}); } catch { resolve(data); }
+                    } else {
+                      reject(new Error(`ADO ${method} ${path} failed: ${res.statusCode} ${data}`));
+                    }
+                  });
+                });
+                req.on('error', reject);
+                if (payload) req.write(payload);
+                req.end();
+              });
+            }
+
+            // Fetch existing child tasks of the parent to dedupe by title
+            let existingChildTitles = new Set();
+            try {
+              const parent = await adoRequest('GET', `/${encodeURIComponent(project)}/_apis/wit/workitems/${parentId}?$expand=relations&api-version=7.1`);
+              const childIds = (parent.relations || [])
+                .filter(r => r.rel === 'System.LinkTypes.Hierarchy-Forward')
+                .map(r => {
+                  const parts = r.url.split('/');
+                  return parts[parts.length - 1];
+                })
+                .filter(Boolean);
+              if (childIds.length > 0) {
+                // Batch fetch in chunks of 200
+                for (let i = 0; i < childIds.length; i += 200) {
+                  const chunk = childIds.slice(i, i + 200).join(',');
+                  const batch = await adoRequest('GET', `/${encodeURIComponent(project)}/_apis/wit/workitems?ids=${chunk}&fields=System.Title,System.State&api-version=7.1`);
+                  for (const wi of (batch.value || [])) {
+                    const state = wi.fields['System.State'];
+                    if (state && state !== 'Closed' && state !== 'Removed' && state !== 'Done') {
+                      existingChildTitles.add((wi.fields['System.Title'] || '').trim());
+                    }
+                  }
+                }
+              }
+            } catch (err) {
+              core.warning(`Could not fetch existing children for dedupe: ${err.message}`);
+            }
+
+            const lookbackLabel = process.env.LOOKBACK_DAYS || '1';
+            const lowRepos = results.filter(r => r.dailySuccessPercent !== null && r.dailySuccessPercent < threshold);
+
+            if (lowRepos.length === 0) {
+              core.info(`No repos below ${threshold}% success. No tasks created.`);
+              return;
+            }
+
+            const created = [];
+            const skipped = [];
+            const failed = [];
+
+            for (const r of lowRepos) {
+              const title = `[Pipeline Health] ${r.repo} success rate ${r.dailySuccessPercent}% (last ${lookbackLabel}d)`;
+              if (existingChildTitles.has(title)) {
+                skipped.push(`${r.repo} (existing open task)`);
+                continue;
+              }
+
+              const failedJobsHtml = (r.failedJobs && r.failedJobs.length > 0)
+                ? '<ul>' + r.failedJobs.map(j => `<li><a href="${j.url}">${j.name}</a> — ${j.conclusion}${j.failedSteps && j.failedSteps.length ? ': ' + j.failedSteps.join(', ') : ''}</li>`).join('') + '</ul>'
+                : '<p>No failed job details captured.</p>';
+
+              const description = `
+                <p><b>Repository:</b> <a href="${r.repoUrl}">${r.fullName}</a></p>
+                <p><b>Workflow:</b> <a href="${r.repoUrl}/actions/workflows/deploy-v2.yml">deploy-v2.yml</a></p>
+                <p><b>Success rate (last ${lookbackLabel} day(s)):</b> ${r.dailySuccessPercent}% (${r.dailySuccessful}/${r.dailyCompleted} completed, ${r.dailyTotal} total)</p>
+                <p><b>Latest run:</b> ${r.runUrl ? `<a href="${r.runUrl}">${r.runUrl}</a>` : 'n/a'} — status: ${r.status}, conclusion: ${r.conclusion || 'n/a'}</p>
+                <p><b>Failed jobs:</b></p>
+                ${failedJobsHtml}
+                <p><i>Auto-created by Monitor Deploy-v2 pipeline run <a href="${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}">#${process.env.GITHUB_RUN_ID}</a>.</i></p>
+              `.trim();
+
+              const patchDoc = [
+                { op: 'add', path: '/fields/System.Title', value: title },
+                { op: 'add', path: '/fields/System.Description', value: description },
+                { op: 'add', path: '/fields/System.Tags', value: 'pipeline-health; auto-created' },
+                {
+                  op: 'add',
+                  path: '/relations/-',
+                  value: {
+                    rel: 'System.LinkTypes.Hierarchy-Reverse',
+                    url: `${orgBaseUrl}/${encodeURIComponent(project)}/_apis/wit/workItems/${parentId}`
+                  }
+                }
+              ];
+
+              try {
+                const wi = await adoRequest(
+                  'POST',
+                  `/${encodeURIComponent(project)}/_apis/wit/workitems/$Task?api-version=7.1`,
+                  patchDoc,
+                  'application/json-patch+json'
+                );
+                created.push(`${r.repo} → Task #${wi.id}`);
+              } catch (err) {
+                failed.push(`${r.repo}: ${err.message}`);
+              }
+            }
+
+            core.info(`Created: ${created.length}, Skipped: ${skipped.length}, Failed: ${failed.length}`);
+            if (created.length) core.info('Created:\n  - ' + created.join('\n  - '));
+            if (skipped.length) core.info('Skipped:\n  - ' + skipped.join('\n  - '));
+            if (failed.length) core.warning('Failed:\n  - ' + failed.join('\n  - '));
+
+            await core.summary
+              .addHeading('🛠️ Azure DevOps Tasks', 2)
+              .addRaw(`Threshold: < ${threshold}% · Parent User Story: [#${parentId}](${url})\n\n`)
+              .addRaw(`- Created: **${created.length}**\n- Skipped (dedup): **${skipped.length}**\n- Failed: **${failed.length}**\n`)
+              .write();
+
       - name: Send email notification via Logic App
         shell: bash
         env:
